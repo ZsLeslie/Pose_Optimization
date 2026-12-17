@@ -1,0 +1,10 @@
+__pycache__/
+.vscode/
+extrinsics/
+images/
+outputs/
+poses/
+sparse_metric/
+tests/
+*.ply
+*.yaml
