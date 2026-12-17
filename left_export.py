@@ -1,7 +1,39 @@
-"""Export one metric COLMAP sparse reconstruction with calibrated left images."""
+"""Export the metric COLMAP model and the optimized poses in the input schema."""
+import json
+from copy import deepcopy
+
 import cv2 as cv
 import numpy as np
 import pycolmap
+
+
+def write_poses(path, source, frames, images, model):
+    """Map time-sorted left images back to the original JSON frame order."""
+    names = {frame["front_image_name"]: image.stem + ".png"
+             for frame, image in zip(frames, images, strict=True)}
+    poses = {image.name: image.cam_from_world() for image in model.images.values()}
+    if len(names) != len(source["frames"]) or set(names.values()) != set(poses):
+        raise ValueError("Input frames and optimized left images do not match")
+
+    result = deepcopy(source)
+    for frame in result["frames"]:
+        pose = poses[names[frame["front_image_name"]]]
+        left = frame["poses"]["left"]
+        # PyCOLMAP exposes xyzw. Keep the input's wxyz convention and sign branch.
+        q = np.roll(pose.rotation.quat, 1)
+        if q @ left["qvec_wxyz"] < 0:
+            q = -q
+        forward = np.eye(4)
+        forward[:3] = pose.matrix()
+        inverse = np.eye(4)
+        inverse[:3] = pose.inverse().matrix()
+        left.update(qvec_wxyz=q.tolist(), tvec=forward[:3, 3].tolist(),
+                    camera_center_world=inverse[:3, 3].tolist(),
+                    camera_from_world=forward.tolist(), world_from_camera=inverse.tolist())
+
+    path.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
+                    encoding="utf-8")
+    print(f"Poses: {path.resolve()}")
 
 
 def export(out, images, K, size, dist, mirrored, R, C, X, cam, point, xy):
@@ -67,3 +99,4 @@ def export(out, images, K, size, dist, mirrored, R, C, X, cam, point, xy):
         raise IOError("COLMAP model failed read-back validation")
     print(check.summary())
     print(f"Model: {model_dir.resolve()}\nImages: {image_dir.resolve()}")
+    return check

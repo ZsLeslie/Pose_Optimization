@@ -104,15 +104,19 @@ def solve(args, frames, K, pixels, cameras, edges):
 
 def main():
     args = options()
-    _, frames, images, _, K, size, dist = inputs(args.root, args.max_dt_ms, args.intrinsics)
+    source, frames, images, _, K, size, dist = inputs(args.root, args.max_dt_ms, args.intrinsics)
+    pose_path = args.output / "poses.json"
+    if pose_path.resolve() == (args.root / "poses/poses.json").resolve():
+        raise ValueError("Output poses.json must be separate from the input poses.json")
     if (args.output / "images").resolve() == images[0].parent.resolve():
         raise ValueError("Output images must be separate from the original images")
     raw, cameras, edges = measurements(images, size, args.cache, args.refresh)
     pixels = camera_pixels(raw, size[0], K, dist, args.mirrored)
     print(f"Horizontal mirror correction: {args.mirrored}, undistortion: {dist is not None}", flush=True)
     result = solve(args, frames, K, pixels, cameras, edges)
-    from left_export import export
-    export(args.output, images, K, size, dist, args.mirrored, *result)
+    from left_export import export, write_poses
+    model = export(args.output, images, K, size, dist, args.mirrored, *result)
+    write_poses(pose_path, source, frames, images, model)
 
 
 if __name__ == "__main__":

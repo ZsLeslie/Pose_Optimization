@@ -1,6 +1,8 @@
 # 左相机视觉与激光雷达联合优化
 
-默认只导出一套左相机 COLMAP 二进制稀疏重建。三维点来自左图特征轨迹，激光点云用于约束优化。模型沿用输入前相机参考系，单位为米。
+默认导出左相机 COLMAP 二进制稀疏重建和 [outputs/poses.json](outputs/poses.json)。三维点来自左图特征轨迹，激光点云用于约束优化。模型沿用输入前相机参考系，单位为米。
+
+输出目录下的 `poses.json` 沿用 `poses/poses.json` 的结构、元数据和帧顺序。每帧仅更新 `poses.left` 的 `qvec_wxyz`、`tvec`、`camera_center_world`、`camera_from_world` 和 `world_from_camera`。四元数按 wxyz 排列，表示世界到相机的旋转。front、mid 和 right 位姿保持原值。
 
 ## 在 COLMAP 中使用
 
@@ -18,7 +20,7 @@ D:/Software/miniconda/envs/lidar/python.exe optimize_left_poses.py
 D:/Software/miniconda/envs/lidar/python.exe -B -m unittest discover -s tests -v
 ```
 
-默认读入 `poses/poses.json`、`images/left_*.jpg`、`left_camera_intrinsic.yaml` 和 `laser_456_reference.ply`。使用 `--lidar PATH` 指定同坐标系、同尺度且有重叠的 ASCII PLY，前三列为 x、y、z。控制台显示验证误差，不写旧版 JSON、CSV、PLY、图表或报告。
+默认读入 `poses/poses.json`、`images/left_*.jpg`、`left_camera_intrinsic.yaml` 和 `laser_456_reference.ply`。使用 `--lidar PATH` 指定同坐标系、同尺度且有重叠的 ASCII PLY，前三列为 x、y、z。控制台显示验证误差。
 
 | 选项 | 用途 |
 |---|---|
