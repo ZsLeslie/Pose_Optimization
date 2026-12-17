@@ -6,5 +6,6 @@ outputs/
 poses/
 sparse_metric/
 tests/
+laser/
 *.ply
 *.yaml
