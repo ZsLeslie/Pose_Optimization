@@ -66,8 +66,9 @@ def features(path, sift, size):
     return xy, np.sqrt(desc / np.maximum(desc.sum(axis=1, keepdims=True), 1e-9))
 
 
-def match(a, b):
-    matcher = cv.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=64))
+def match(a, b, matcher=None):
+    if matcher is None:
+        matcher = cv.FlannBasedMatcher(dict(algorithm=1, trees=4), dict(checks=64))
 
     def nearest(x, y):
         return {m.queryIdx: m.trainIdx for m, n in matcher.knnMatch(x, y, k=2)

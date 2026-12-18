@@ -23,9 +23,8 @@
 本机使用 Python 3.10、NumPy、SciPy、OpenCV 和 PyCOLMAP 4.1.1。在项目根目录运行以下命令完成优化并验证结果。
 
 ```powershell
-D:/Software/miniconda/envs/lidar/python.exe src/optimize_left_poses.py --camera left
-D:/Software/miniconda/envs/lidar/python.exe src/optimize_left_poses.py --camera right
-D:/Software/miniconda/envs/lidar/python.exe -B -m unittest discover -s tests -v
+D:/Software/miniconda/envs/lidar/python.exe src/optimize_poses.py --camera left
+D:/Software/miniconda/envs/lidar/python.exe src/optimize_poses.py --camera right
 ```
 
 默认读入 `poses/poses.json`、所选相机的图像与内参和 `laser_456_reference.ply`。使用 `--lidar PATH` 指定同坐标系、同尺度且有重叠的 ASCII PLY，前三列为 x、y、z。控制台显示验证误差。
@@ -33,7 +32,7 @@ D:/Software/miniconda/envs/lidar/python.exe -B -m unittest discover -s tests -v
 可以单独指定任意输入路径。显式传入的相对路径以运行命令时的工作目录为准。`--root` 只影响未指定的默认路径。下面以右相机为例。
 
 ```powershell
-python src/optimize_left_poses.py --camera right `
+python src/optimize_poses.py --camera right `
   --image-dir .\right_images `
   --poses .\poses\poses.json `
   --intrinsics .\right_camera_intrinsic.yaml `
@@ -52,10 +51,30 @@ python src/optimize_left_poses.py --camera right `
 | `--no-mirrored` | 仅当原始输入已与标定方向一致时使用 |
 | `--cache PATH.npz` | 可选的匹配缓存，默认不写。与 `--refresh` 一起使用可强制刷新 |
 
+## 使用 COLMAP 数据库
+
+本批左相机的 [ALIKED + LightGlue 对照结果与复现命令](comparison.md) 包括全量匹配、限制帧间隔两组实验及 RootSIFT 基线。
+
+```powershell
+python src/optimize_poses.py --camera left --database database.db --database-pixels unmirrored --database-max-gap 2 --output output/left_aliked_gap2
+```
+
+`--database` 只读加载 `keypoints` 和 `two_view_geometries` 中通过几何检验的对应关系，跳过 RootSIFT 提取与匹配，不能与 `--cache` 或 `--refresh` 同用。按不含扩展名的文件名关联 PNG 和 JPEG，按时间戳重排匹配的两个端点，要求图像分辨率一致。COLMAP 坐标减去 0.5 后进入 OpenCV 坐标系。内参与畸变系数仍以 YAML 为准。
+
+`--database-pixels` 选择提取特征时的图像状态，和用于导出图像的原始 JPEG 镜像设置相互独立。
+
+| 取值 | 数据库特征的坐标处理 |
+|---|---|
+| `unmirrored`（本批默认） | 图像已恢复标定方向，只按 YAML 去畸变 |
+| `raw` | 与输入 JPEG 一致，按 `--mirrored` 设置翻转，再去畸变 |
+| `undistorted` | 已恢复标定方向且已用同一内参去畸变，直接使用 |
+
+不指定 `--database-max-gap` 时使用全部有效图像对。指定 `2` 时只使用间隔 1、2 帧的图像对。数据库模式默认输出目录名会增加 `_colmap`，不同实验请通过 `--output` 区分目录。
+
 ## 算法与假设
 
 1. 从输入 JSON 读取位姿。按毫秒时间戳为每个 front 帧寻找所选相机最近的图像，要求一一对应且时间差不超过 `--max-dt-ms`（默认 50）。没有插值或估计时间偏移。
-2. 读取对应的内参。当前左相机文件不含畸变系数，右相机使用原标定工程 `stereo_calib/src/right_camera_intrinsic.yaml` 的内参和畸变系数。已经去畸变的图像应使用对应的新内参并省略畸变系数。
+2. 读取对应的内参。当前左右相机的 YAML 均包含畸变系数。已经去畸变的原始输入图像应使用对应的新内参并省略畸变系数。
 3. 在半分辨率提取 RootSIFT，将特征坐标转换到原图尺度。在相邻帧和跨一帧图像间做双向匹配及 MAGSAC 基础矩阵筛选。可选缓存 仅保存原图坐标和匹配关系，按图像内容、分辨率、OpenCV 版本和匹配代码校验。每次运行都会重新应用镜像设置和内参。
 4. 将匹配连成轨迹，剔除同帧有多个不同观测的冲突轨迹。按轨迹随机留出约 20% 做验证，其余轨迹用于拟合。基于原始 JSON 推导共享外参，保持相机光心不变。由于运动接近直线，只拟合垂直于主要运动方向的两个旋转分量。
 5. 用多视图射线三角化，检查正深度、视差和初始重投影误差。以共享修正后的每帧旋转和原始光心为软约束，同时优化左相机位姿和三维点。用 Schur 消元求解两轮鲁棒 BA，Huber 阈值依次为 3 和 1.5 像素。每轮结束后剔除误差达到 4 像素的观测及不足两帧的点。

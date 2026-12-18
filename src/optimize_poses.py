@@ -11,6 +11,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from left_matches import camera_pixels, inputs, measurements
+from colmap_matches import database_matches
 from left_ba import bundle, project, triangulate
 from left_geometry import align, split_tracks, validate
 from left_lidar import check_alignment, read_xyz, refine
@@ -24,8 +25,20 @@ def options():
     parser.add_argument("--image-dir", type=Path,
                         help="Directory of left_*.jpg or right_*.jpg (default: ROOT/images or ROOT/right_images)")
     parser.add_argument("--poses", type=Path, help="Input pose JSON (default: ROOT/poses/poses.json)")
-    parser.add_argument("--output", type=Path, help="Default: ROOT/outputs or ROOT/outputs_right")
-    parser.add_argument("--cache", type=Path, help="Optional feature cache (.npz)")
+    result = parser.add_mutually_exclusive_group()
+    result.add_argument("--output", type=Path, help="Output directory (database runs add _colmap by default)")
+    result.add_argument("--compare-poses", type=Path, nargs="+", metavar="JSON",
+                        help="Evaluate pose JSON files on the same held-out matches without optimizing")
+    features = parser.add_mutually_exclusive_group()
+    features.add_argument("--cache", type=Path, help="Optional RootSIFT feature cache (.npz)")
+    features.add_argument("--database", type=Path, help="Read verified COLMAP matches instead of RootSIFT")
+    features.add_argument("--compare-orb", action="store_true",
+                          help="Use independent ORB matches with --compare-poses")
+    parser.add_argument("--database-pixels", choices=("raw", "unmirrored", "undistorted"),
+                        help="Database image coordinates: original, mirror corrected (default), "
+                             "or mirror corrected and undistorted")
+    parser.add_argument("--database-max-gap", type=int,
+                        help="Limit frame gap. In comparison mode use common holdouts with the full database")
     parser.add_argument("--refresh", action="store_true", help="Recompute cached feature matches")
     parser.add_argument("--intrinsics", type=Path, help="Calibration YAML for the unmirrored view")
     parser.add_argument("--mirrored", action=argparse.BooleanOptionalAction, default=True,
@@ -39,10 +52,24 @@ def options():
     mode.add_argument("--lidar", type=Path, help="Metric ASCII PLY in the front world frame")
     parser.add_argument("--lidar-sigma-m", type=float, default=.020)
     args = parser.parse_args()
+    if args.compare_orb and not args.compare_poses:
+        parser.error("--compare-orb requires --compare-poses")
+    if args.compare_poses and len(args.compare_poses) < 2:
+        parser.error("Provide at least two pose JSON files for comparison")
+    if args.database_max_gap is not None and args.database_max_gap < 1:
+        parser.error("--database-max-gap must be positive")
+    if (args.database_pixels or args.database_max_gap) and args.database is None:
+        parser.error("--database-pixels and --database-max-gap require --database")
+    if args.database is not None:
+        if not args.database.is_file() or args.refresh:
+            parser.error("--database requires an existing file and cannot be combined with --refresh")
+        args.database_pixels = args.database_pixels or "unmirrored"
     if min(args.rotation_sigma_deg, args.position_sigma_m, args.iterations, args.lidar_sigma_m) <= 0:
         parser.error("Positive prior sigmas and iteration count required")
     if args.output is None:
         folder = "outputs" if args.camera == "left" else "outputs_right"
+        if args.database is not None:
+            folder += "_colmap"
         args.output = args.root / (folder + ("_visual" if args.visual_only else ""))
     if not args.visual_only and args.lidar is None:
         args.lidar = args.root / "laser_456_reference.ply"
@@ -108,21 +135,51 @@ def solve(args, frames, K, pixels, cameras, edges):
     return r, c, X, cam, point, xy
 
 
+def observations(args, images, K, size, dist):
+    if args.compare_orb:
+        from pose_comparison import orb_pairs
+        return orb_pairs(images, size, K, dist, args.mirrored)
+    if args.database is None:
+        raw, cameras, edges = measurements(images, size, args.cache, args.refresh)
+    else:
+        gap = None if args.compare_poses else args.database_max_gap
+        raw, cameras, edges = database_matches(args.database, images, size, gap)
+    flip = args.mirrored and args.database_pixels in (None, "raw")
+    distortion = None if args.database_pixels == "undistorted" else dist
+    pixels = camera_pixels(raw, size[0], K, distortion, flip)
+    print(f"Keypoint mirror correction: {flip}, undistortion: {distortion is not None}", flush=True)
+    if args.compare_poses:
+        hold = split_tracks(cameras, edges)[-1]
+        if args.database_max_gap:
+            # Removing edges changes connected components and therefore the split.
+            gaps = cameras[edges[:, 1]] - cameras[edges[:, 0]]
+            limited = split_tracks(cameras, edges[gaps <= args.database_max_gap])[-1]
+            common = set(map(tuple, hold)).intersection(map(tuple, limited))
+            if not common:
+                raise ValueError("No shared holdout matches for the two frame gaps")
+            hold = np.array(sorted(common))
+        return pixels, cameras, hold
+    return pixels, cameras, edges
+
+
 def main():
     args = options()
     source, frames, images, offsets, K, size, dist = inputs(
         args.root, args.max_dt_ms, args.intrinsics, args.camera,
         image_dir=args.image_dir, poses_path=args.poses)
     print(f"Camera: {args.camera}, {len(images)} images, max time offset {abs(offsets).max()} ms", flush=True)
+    if args.compare_poses:
+        from pose_comparison import compare
+        compare(args.compare_poses, args.camera, frames, K,
+                *observations(args, images, K, size, dist), args.lidar)
+        return
     pose_path = args.output / "poses.json"
     if pose_path.resolve() == (args.root / "poses/poses.json").resolve() or (
             args.poses is not None and pose_path.exists() and pose_path.samefile(args.poses)):
         raise ValueError("Output poses.json must be separate from the input poses.json")
     if (args.output / "images").resolve() == images[0].parent.resolve():
         raise ValueError("Output images must be separate from the original images")
-    raw, cameras, edges = measurements(images, size, args.cache, args.refresh)
-    pixels = camera_pixels(raw, size[0], K, dist, args.mirrored)
-    print(f"Horizontal mirror correction: {args.mirrored}, undistortion: {dist is not None}", flush=True)
+    pixels, cameras, edges = observations(args, images, K, size, dist)
     result = solve(args, frames, K, pixels, cameras, edges)
     from left_export import export, write_poses
     model = export(args.output, images, K, size, dist, args.mirrored, *result)
