@@ -1,4 +1,4 @@
-"""Optimize the left trajectory using visual and laser constraints in metric BA."""
+"""Optimize a side camera trajectory using visual and laser constraints in metric BA."""
 import argparse
 import os
 from pathlib import Path
@@ -18,13 +18,18 @@ from left_lidar import check_alignment, read_xyz, refine
 
 def options():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent)
-    parser.add_argument("--output", type=Path, help="Default: ROOT/outputs")
+    parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
+                        help="Base for default paths only (default: project directory)")
+    parser.add_argument("--camera", choices=("left", "right"), default="left")
+    parser.add_argument("--image-dir", type=Path,
+                        help="Directory of left_*.jpg or right_*.jpg (default: ROOT/images or ROOT/right_images)")
+    parser.add_argument("--poses", type=Path, help="Input pose JSON (default: ROOT/poses/poses.json)")
+    parser.add_argument("--output", type=Path, help="Default: ROOT/outputs or ROOT/outputs_right")
     parser.add_argument("--cache", type=Path, help="Optional feature cache (.npz)")
     parser.add_argument("--refresh", action="store_true", help="Recompute cached feature matches")
     parser.add_argument("--intrinsics", type=Path, help="Calibration YAML for the unmirrored view")
     parser.add_argument("--mirrored", action=argparse.BooleanOptionalAction, default=True,
-                        help="Left images on disk are horizontally mirrored (default: yes)")
+                        help="Input images are horizontally mirrored (default: yes)")
     parser.add_argument("--max-dt-ms", type=int, default=50)
     parser.add_argument("--rotation-sigma-deg", type=float, default=0.15)
     parser.add_argument("--position-sigma-m", type=float, default=0.002)
@@ -37,7 +42,8 @@ def options():
     if min(args.rotation_sigma_deg, args.position_sigma_m, args.iterations, args.lidar_sigma_m) <= 0:
         parser.error("Positive prior sigmas and iteration count required")
     if args.output is None:
-        args.output = args.root / ("outputs_visual" if args.visual_only else "outputs")
+        folder = "outputs" if args.camera == "left" else "outputs_right"
+        args.output = args.root / (folder + ("_visual" if args.visual_only else ""))
     if not args.visual_only and args.lidar is None:
         args.lidar = args.root / "laser_456_reference.ply"
     if args.lidar is not None and not args.lidar.is_file():
@@ -58,12 +64,12 @@ def solve(args, frames, K, pixels, cameras, edges):
     def matrices(camera):
         return np.array([f["poses"][camera]["camera_from_world"] for f in frames])
 
-    T = matrices("left")
+    T = matrices(args.camera)
     ext = T @ np.linalg.inv(matrices("front"))
     if not np.allclose(ext, ext[0], atol=1e-6):
-        raise ValueError("Input left poses do not have a shared front-to-left transform")
+        raise ValueError(f"Input poses do not have a shared front-to-{args.camera} transform")
     R = T[:, :3, :3]
-    C = np.array([f["poses"]["left"]["camera_center_world"] for f in frames])
+    C = np.array([f["poses"][args.camera]["camera_center_world"] for f in frames])
     if not np.allclose((R @ C[..., None])[..., 0], -T[:, :3, 3], atol=1e-7):
         raise ValueError("Inconsistent input translations and camera centers")
     ids, point, fit, hold = split_tracks(cameras, edges)
@@ -104,9 +110,13 @@ def solve(args, frames, K, pixels, cameras, edges):
 
 def main():
     args = options()
-    source, frames, images, _, K, size, dist = inputs(args.root, args.max_dt_ms, args.intrinsics)
+    source, frames, images, offsets, K, size, dist = inputs(
+        args.root, args.max_dt_ms, args.intrinsics, args.camera,
+        image_dir=args.image_dir, poses_path=args.poses)
+    print(f"Camera: {args.camera}, {len(images)} images, max time offset {abs(offsets).max()} ms", flush=True)
     pose_path = args.output / "poses.json"
-    if pose_path.resolve() == (args.root / "poses/poses.json").resolve():
+    if pose_path.resolve() == (args.root / "poses/poses.json").resolve() or (
+            args.poses is not None and pose_path.exists() and pose_path.samefile(args.poses)):
         raise ValueError("Output poses.json must be separate from the input poses.json")
     if (args.output / "images").resolve() == images[0].parent.resolve():
         raise ValueError("Output images must be separate from the original images")
@@ -116,7 +126,7 @@ def main():
     result = solve(args, frames, K, pixels, cameras, edges)
     from left_export import export, write_poses
     model = export(args.output, images, K, size, dist, args.mirrored, *result)
-    write_poses(pose_path, source, frames, images, model)
+    write_poses(pose_path, source, frames, images, model, args.camera)
 
 
 if __name__ == "__main__":

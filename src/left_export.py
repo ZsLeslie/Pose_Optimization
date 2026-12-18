@@ -7,29 +7,29 @@ import numpy as np
 import pycolmap
 
 
-def write_poses(path, source, frames, images, model):
-    """Map time-sorted left images back to the original JSON frame order."""
+def write_poses(path, source, frames, images, model, camera="left"):
+    """Map time-sorted side camera images back to the original JSON frame order."""
     names = {frame["front_image_name"]: image.stem + ".png"
              for frame, image in zip(frames, images, strict=True)}
     poses = {image.name: image.cam_from_world() for image in model.images.values()}
     if len(names) != len(source["frames"]) or set(names.values()) != set(poses):
-        raise ValueError("Input frames and optimized left images do not match")
+        raise ValueError(f"Input frames and optimized {camera} images do not match")
 
     result = deepcopy(source)
     for frame in result["frames"]:
         pose = poses[names[frame["front_image_name"]]]
-        left = frame["poses"]["left"]
+        target = frame["poses"][camera]
         # PyCOLMAP exposes xyzw. Keep the input's wxyz convention and sign branch.
         q = np.roll(pose.rotation.quat, 1)
-        if q @ left["qvec_wxyz"] < 0:
+        if q @ target["qvec_wxyz"] < 0:
             q = -q
         forward = np.eye(4)
         forward[:3] = pose.matrix()
         inverse = np.eye(4)
         inverse[:3] = pose.inverse().matrix()
-        left.update(qvec_wxyz=q.tolist(), tvec=forward[:3, 3].tolist(),
-                    camera_center_world=inverse[:3, 3].tolist(),
-                    camera_from_world=forward.tolist(), world_from_camera=inverse.tolist())
+        target.update(qvec_wxyz=q.tolist(), tvec=forward[:3, 3].tolist(),
+                      camera_center_world=inverse[:3, 3].tolist(),
+                      camera_from_world=forward.tolist(), world_from_camera=inverse.tolist())
 
     path.write_text(json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n",
                     encoding="utf-8")
@@ -61,8 +61,11 @@ def export(out, images, K, size, dist, mirrored, R, C, X, cam, point, xy):
     rgb = np.zeros((len(X), 3), dtype=np.float64)
     for i, path in enumerate(images):
         ids = np.flatnonzero(cam == i)
-        if not len(ids) or len(np.unique(point[ids])) != len(ids):
-            raise ValueError(f"Missing or duplicate observations in {path.name}")
+        if len(np.unique(point[ids])) != len(ids):
+            raise ValueError(f"Duplicate observations in {path.name}")
+        if not len(ids):
+            # The pose prior still constrains this frame. Never invent landmarks.
+            print(f"Warning: {path.name} has no observations; using the shared rig pose prior", flush=True)
         image = cv.imread(str(path), cv.IMREAD_COLOR | cv.IMREAD_IGNORE_ORIENTATION)
         if image is None or image.shape[:2][::-1] != size:
             raise ValueError(f"Invalid input image: {path}")
@@ -84,7 +87,7 @@ def export(out, images, K, size, dist, mirrored, R, C, X, cam, point, xy):
         x, y = np.clip(np.rint(xy[ids]).astype(int), 0, np.array(size) - 1).T
         rgb[point[ids]] += image[y, x, ::-1]
         if image_id % 25 == 0 or image_id == len(images):
-            print(f"Exported {image_id}/{len(images)} left images", flush=True)
+            print(f"Exported {image_id}/{len(images)} images", flush=True)
 
     colors = np.rint(rgb / np.bincount(point)[:, None]).astype(np.uint8)
     for xyz, track, color in zip(X, tracks, colors):

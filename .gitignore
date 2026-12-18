@@ -2,10 +2,11 @@ __pycache__/
 .vscode/
 extrinsics/
 images/
-outputs/
+output/
 poses/
 sparse_metric/
 tests/
 laser/
+right_images/
 *.ply
 *.yaml

@@ -1,4 +1,4 @@
-"""Data association and calibrated feature measurements for the left camera."""
+"""Data association and calibrated feature measurements for a side camera."""
 import hashlib
 import json
 from pathlib import Path
@@ -11,29 +11,36 @@ def timestamp(path):
     return int(Path(path).stem.rsplit("_", 1)[1])
 
 
-def inputs(root, max_dt_ms, intrinsics=None):
-    source = json.loads((root / "poses/poses.json").read_text(encoding="utf-8-sig"))
+def inputs(root, max_dt_ms, intrinsics=None, camera="left", *, image_dir=None, poses_path=None):
+    poses_path = poses_path or root / "poses/poses.json"
+    source = json.loads(poses_path.read_text(encoding="utf-8-sig"))
     meta = source["metadata"]
     if (meta["length_unit"], meta["quaternion_order"], meta["quaternion_direction"]) != (
             "m", "wxyz", "world_to_camera"):
         raise ValueError("Expected metric world-to-camera poses in wxyz order")
     frames = sorted(source["frames"], key=lambda f: timestamp(f["front_image_name"]))
-    images = sorted((root / "images").glob("left_*.jpg"), key=timestamp)
-    if len(frames) < 3 or not images:
-        raise ValueError("Missing frames or left images")
+    image_dir = image_dir or root / {"left": "images", "right": "right_images"}[camera]
+    images = sorted(image_dir.glob(f"{camera}_*.jpg"), key=timestamp)
+    if len(frames) < 3:
+        raise ValueError(f"Expected at least three frames in {poses_path}")
+    if not images:
+        raise ValueError(f"No {camera}_*.jpg images in {image_dir}")
     dt = np.subtract.outer([timestamp(p) for p in images],
                            [timestamp(f["front_image_name"]) for f in frames])
     indices = abs(dt).argmin(axis=0)
     offsets = dt[indices, np.arange(len(frames))]
     if np.any(np.diff(indices) <= 0) or abs(offsets).max() > max_dt_ms:
-        raise ValueError("Left timestamps are ambiguous, missing or too far apart")
-    fs = cv.FileStorage(str(intrinsics or root / "left_camera_intrinsic.yaml"), cv.FILE_STORAGE_READ)
+        raise ValueError(f"{camera} timestamps are ambiguous, missing or too far apart")
+    calibration = intrinsics or root / f"{camera}_camera_intrinsic.yaml"
+    if not calibration.is_file():
+        raise FileNotFoundError(f"Missing {camera} calibration: {calibration}. Use --intrinsics PATH.")
+    fs = cv.FileStorage(str(calibration), cv.FILE_STORAGE_READ)
     K = fs.getNode("camera_matrix").mat()
     size = tuple(int(fs.getNode("image_" + key).real()) for key in ("width", "height"))
     dist = fs.getNode("distortion_coefficients").mat()
     fs.release()
     if K is None or K.shape != (3, 3) or min(size) <= 0:
-        raise ValueError("Invalid left camera calibration")
+        raise ValueError(f"Invalid {camera} camera calibration")
     return source, frames, [images[i] for i in indices], offsets, K, size, dist
 
 
