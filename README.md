@@ -23,8 +23,8 @@
 本机使用 Python 3.10、NumPy、SciPy、OpenCV 和 PyCOLMAP 4.1.1。在项目根目录运行以下命令完成优化并验证结果。
 
 ```powershell
-D:/Software/miniconda/envs/lidar/python.exe src/optimize_left_poses.py --camera left
-D:/Software/miniconda/envs/lidar/python.exe src/optimize_left_poses.py --camera right
+D:/Software/miniconda/envs/lidar/python.exe src/optimize_poses.py --camera left
+D:/Software/miniconda/envs/lidar/python.exe src/optimize_poses.py --camera right
 D:/Software/miniconda/envs/lidar/python.exe -B -m unittest discover -s tests -v
 ```
 
@@ -33,7 +33,7 @@ D:/Software/miniconda/envs/lidar/python.exe -B -m unittest discover -s tests -v
 可以单独指定任意输入路径。显式传入的相对路径以运行命令时的工作目录为准。`--root` 只影响未指定的默认路径。下面以右相机为例。
 
 ```powershell
-python src/optimize_left_poses.py --camera right `
+python src/optimize_poses.py --camera right `
   --image-dir .\right_images `
   --poses .\poses\poses.json `
   --intrinsics .\right_camera_intrinsic.yaml `

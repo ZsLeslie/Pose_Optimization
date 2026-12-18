@@ -10,3 +10,4 @@ laser/
 right_images/
 *.ply
 *.yaml
+*.db
