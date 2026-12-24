@@ -7,6 +7,7 @@ poses/
 sparse_metric/
 tests/
 laser/
+intrinsics/
 *.ply
 *.yaml
 *.db
