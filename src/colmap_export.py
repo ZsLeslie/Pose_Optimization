@@ -6,6 +6,8 @@ import cv2 as cv
 import numpy as np
 import pycolmap
 
+from camera_io import read_image
+
 
 def write_poses(path, source, frames, images, model, camera="left"):
     """Map time-sorted side camera images back to the original JSON frame order."""
@@ -66,11 +68,7 @@ def export(out, images, K, size, dist, mirrored, R, C, X, cam, point, xy):
         if not len(ids):
             # The pose prior still constrains this frame. Never invent landmarks.
             print(f"Warning: {path.name} has no observations; using the shared rig pose prior", flush=True)
-        image = cv.imread(str(path), cv.IMREAD_COLOR | cv.IMREAD_IGNORE_ORIENTATION)
-        if image is None or image.shape[:2][::-1] != size:
-            raise ValueError(f"Invalid input image: {path}")
-        if mirrored:
-            image = cv.flip(image, 1)
+        image = read_image(path, size, color=True, mirrored=mirrored)
         if maps is not None:
             image = cv.remap(image, *maps, interpolation=cv.INTER_LINEAR)
         name = path.stem + ".png"
@@ -103,3 +101,9 @@ def export(out, images, K, size, dist, mirrored, R, C, X, cam, point, xy):
     print(check.summary())
     print(f"Model: {model_dir.resolve()}\nImages: {image_dir.resolve()}")
     return check
+
+
+def export_result(out, data, result):
+    """Write poses from the verified COLMAP model for the selected camera."""
+    model = export(out, data.paths, data.K, data.size, data.dist, data.mirrored, *result)
+    write_poses(out / "poses.json", data.source, data.frames, data.paths, model, data.camera)

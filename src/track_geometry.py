@@ -4,7 +4,7 @@ from scipy import sparse
 from scipy.optimize import least_squares
 from scipy.spatial.transform import Rotation
 
-from left_ba import mv, skew
+from bundle_adjustment import mv, skew
 
 
 def split_tracks(cam, edges):
@@ -27,6 +27,14 @@ def split_tracks(cam, edges):
     return train_ids, point.ravel(), fit, hold
 
 
+def sampson_residual(F, x, y):
+    """Signed Sampson residual for paired homogeneous image points."""
+    l = mv(F, x)
+    r = mv(F.transpose(0, 2, 1), y)
+    denom = np.sqrt((l[:, :2]**2 + r[:, :2]**2).sum(axis=1))
+    return np.sum(l*y, axis=1) / np.maximum(denom, 1e-15)
+
+
 def epipolar_data(edges, cam, pixels, K):
     a, b = edges.T
     ia = cam[a]
@@ -37,10 +45,7 @@ def epipolar_data(edges, cam, pixels, K):
         rel = R[1:] @ R[:-1].transpose(0, 2, 1)
         t = mv(R[1:], C[:-1] - C[1:])
         F = Ki.T @ skew(t) @ rel @ Ki
-        l = mv(F[ia], x)
-        r = mv(F[ia].transpose(0, 2, 1), y)
-        denom = np.sqrt((l[:, :2]**2 + r[:, :2]**2).sum(axis=1))
-        return np.sum(l*y, axis=1) / np.maximum(denom, 1e-15)
+        return sampson_residual(F[ia], x, y)
 
     return errors
 
@@ -80,19 +85,17 @@ def stats(x):
 
 def validate(stages, hold, cam, xy, K):
     fn = epipolar_data(hold, cam, xy, K)
-    pairs, count = np.unique(cam[hold[:, 0]], return_counts=True)
+    pairs = np.unique(cam[hold[:, 0]])
     records = {}
-    table = {}
+    by_stage = {}
     for name, (R, C) in stages.items():
         e = np.abs(fn(R, C))
         medians = np.array([np.median(e[cam[hold[:, 0]] == i]) for i in pairs])
         records[name] = {"pair_median_px": stats(medians), "all_matches_px": stats(e),
                          "fraction_under_3px": float(np.mean(e < 3))}
-        table[name] = dict(zip(pairs, medians))
+        by_stage[name] = medians
         print(f"Held-out {name}: {np.median(medians):.3f} px", flush=True)
-    records["pairs_improved_over_initial"] = sum(
-        int(table["final"][i] < table["initial"][i]) for i in pairs)
+    records["pairs_improved_over_initial"] = int(np.sum(by_stage["final"] < by_stage["initial"]))
     records["pairs"] = len(pairs)
     records["matches"] = len(hold)
-    table["count"] = dict(zip(pairs, count))
-    return records, table
+    return records

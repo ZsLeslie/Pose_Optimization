@@ -39,6 +39,31 @@ def triangulate(R, C, K, cam, point, xy):
     return X, valid
 
 
+def prune(X, cam, point, xy, good):
+    # Only keep points with two or more independent camera observations.
+    good = good & (np.bincount(point[good], minlength=len(X))[point] >= 2)
+    kept, new = np.unique(point[good], return_inverse=True)
+    if not len(kept):
+        raise ValueError("No tracks survived geometric checks")
+    return X[kept], cam[good], new.ravel(), xy[good]
+
+
+def triangulate_tracks(R, C, K, cameras, pixels, ids, point):
+    """Triangulate training tracks and compact their valid observations."""
+    cam, xy = cameras[ids], pixels[ids]
+    X, valid = triangulate(R, C, K, cam, point, xy)
+    return prune(X, cam, point, xy, valid[point])
+
+
+def projection_jacobians(y, rotations, K, weights):
+    """Weighted camera and world-point Jacobians for 2D reprojection."""
+    P = np.broadcast_to(np.eye(2, 3), (len(y), 2, 3)).copy()
+    P[:, :, 2] = -y[:, :2] / y[:, 2:]
+    P *= (weights * K.diagonal()[:2] / y[:, 2:])[:, :, None]
+    Jp = P @ rotations
+    return np.concatenate([-P @ skew(y), -Jp], axis=2), Jp
+
+
 def normal_blocks(J, residual, index, count):
     H = np.zeros((count, J.shape[2], J.shape[2]))
     g = np.zeros(H.shape[:2])
@@ -75,7 +100,7 @@ def schur_step(Hc, gc, Hp, gp, B, damping, rig_blocks=None):
 
 
 def bundle(R, C, X, cam, point, xy, K, R0, C0, rot_sigma, pos_sigma,
-           huber, max_iter, planes=None, rig=None):
+           huber, max_iter, planes=None, rig=None, anchors=None):
     """Huber image cost in pixels, Gaussian priors on every metric camera pose."""
     n, m = len(R), len(X)
     sigma = np.repeat([np.deg2rad(rot_sigma), pos_sigma], 3)
@@ -96,6 +121,8 @@ def bundle(R, C, X, cam, point, xy, K, R0, C0, rot_sigma, pos_sigma,
             cost += rig_state.cost()
         if planes is not None:
             cost += planes.cost(x)
+        if anchors is not None:
+            cost += anchors.cost(r, c, K)
         if np.any(y[:, 2] < 0.01) or not np.isfinite(cost):
             cost = np.inf
         return cost, error, y, norm, prior
@@ -106,13 +133,10 @@ def bundle(R, C, X, cam, point, xy, K, R0, C0, rot_sigma, pos_sigma,
     for _ in range(max_iter):
         cost, error, y, norm, prior = state
         w = np.sqrt(np.minimum(1., huber / np.maximum(norm, 1e-12)))
-        # d projection / d camera point, with robust IRLS weights.
-        P = np.broadcast_to(np.eye(2, 3), (len(y), 2, 3)).copy()
-        P[:, :, 2] = -y[:, :2] / y[:, 2:]
-        P *= (w / y[:, 2])[:, None, None] * K.diagonal()[None, :2, None]
-        Jp = P @ R[cam]
-        Jc = np.concatenate([-P @ skew(y), -Jp], axis=2)
+        Jc, Jp = projection_jacobians(y, R[cam], K, w[:, None])
         Hc, gc = normal_blocks(Jc, error * w[:, None], cam, n)
+        if anchors is not None:
+            anchors.accumulate(R, C, K, Hc, gc)
         Hp, gp = normal_blocks(Jp, error * w[:, None], point, m)
         if planes is not None:
             planes.accumulate(X, Hp, gp)

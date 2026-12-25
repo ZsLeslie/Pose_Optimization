@@ -10,10 +10,12 @@ for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from left_matches import camera_pixels, inputs, measurements
-from left_ba import bundle, project, triangulate
-from left_geometry import align, split_tracks, validate
-from left_lidar import check_alignment, read_xyz, refine
+from bundle_adjustment import bundle, project, prune, triangulate_tracks
+from camera_io import camera_pixels, load_camera, validate_output
+from colmap_export import export_result
+from lidar_constraints import check_alignment, read_xyz, refine
+from sift_matching import measurements
+from track_geometry import align, split_tracks, validate
 
 
 def options():
@@ -51,46 +53,26 @@ def options():
     return args
 
 
-def prune(X, cam, point, xy, good):
-    # Only keep points with two or more independent camera observations.
-    good = good & (np.bincount(point[good], minlength=len(X))[point] >= 2)
-    kept, new = np.unique(point[good], return_inverse=True)
-    if not len(kept):
-        raise ValueError("No tracks survived geometric checks")
-    return X[kept], cam[good], new.ravel(), xy[good]
-
-
-def solve(args, frames, K, pixels, cameras, edges):
-    def matrices(camera):
-        return np.array([f["poses"][camera]["camera_from_world"] for f in frames])
-
-    T = matrices(args.camera)
-    ext = T @ np.linalg.inv(matrices("front"))
-    if not np.allclose(ext, ext[0], atol=1e-6):
-        raise ValueError(f"Input poses do not have a shared front-to-{args.camera} transform")
-    R = T[:, :3, :3]
-    C = np.array([f["poses"][args.camera]["camera_center_world"] for f in frames])
-    if not np.allclose((R @ C[..., None])[..., 0], -T[:, :3, 3], atol=1e-7):
-        raise ValueError("Inconsistent input translations and camera centers")
+def solve(args, scene, pixels, cameras, edges):
+    K = scene.K
+    R = scene.side[:, :3, :3]
+    C = np.linalg.inv(scene.side)[:, :3, 3]
     ids, point, fit, hold = split_tracks(cameras, edges)
     D = align(R, C, fit, cameras, pixels, K)
     R0 = D @ R
     angle = float(np.rad2deg(Rotation.from_matrix(D).magnitude()))
     print(f"Shared rotation correction: {angle:.4f} deg", flush=True)
-    cam, xy = cameras[ids], pixels[ids]
-    X, valid = triangulate(R0, C, K, cam, point, xy)
-    X, cam, point, xy = prune(X, cam, point, xy, valid[point])
+    X, cam, point, xy = triangulate_tracks(R0, C, K, cameras, pixels, ids, point)
     prior = (K, R0, C, args.rotation_sigma_deg, args.position_sigma_m)
-    r, c, X, err, _, _ = bundle(R0, C, X, cam, point, xy, *prior,
-                                  huber=3.0, max_iter=args.iterations)
-    X, cam, point, xy = prune(X, cam, point, xy, err < 4.0)
-    r, c, X, err, _, _ = bundle(r, c, X, cam, point, xy, *prior,
-                                   huber=1.5, max_iter=args.iterations)
-    X, cam, point, xy = prune(X, cam, point, xy, err < 4.0)
+    r, c = R0, C
+    for huber in (3., 1.5):
+        r, c, X, err, _, _ = bundle(r, c, X, cam, point, xy, *prior,
+                                    huber=huber, max_iter=args.iterations)
+        X, cam, point, xy = prune(X, cam, point, xy, err < 4.)
     stages = {"initial": (R, C), "shared": (R0, C), "visual": (r, c)}
     if args.lidar is not None:
         laser = read_xyz(args.lidar)
-        U = matrices("front")[:, :3, :3].transpose(0, 2, 1)
+        U = scene.front[:, :3, :3].transpose(0, 2, 1)
         baseline = X
         r, c, X, _, _, _ = refine(laser, U, r, c, X, cam, point, xy, prior,
                                   args.lidar_sigma_m, args.iterations)
@@ -101,7 +83,7 @@ def solve(args, frames, K, pixels, cameras, edges):
     pred, depth = project(r, c, X, cam, point, K)
     if np.any(depth[:, 2] <= 0) or not np.all(np.isfinite(pred)):
         raise ValueError("Invalid point depths or projections")
-    validation, _ = validate(stages, hold, cameras, pixels, K)
+    validation = validate(stages, hold, cameras, pixels, K)
     print(f"Reprojection median: {np.median(np.linalg.norm(pred-xy, axis=1)):.3f} px")
     if validation["final"]["pair_median_px"]["median"] >= validation["initial"]["pair_median_px"]["median"]:
         raise RuntimeError("No improvement on held-out tracks")
@@ -110,23 +92,15 @@ def solve(args, frames, K, pixels, cameras, edges):
 
 def main():
     args = options()
-    source, frames, images, offsets, K, size, dist = inputs(
-        args.root, args.max_dt_ms, args.intrinsics, args.camera,
-        image_dir=args.image_dir, poses_path=args.poses)
-    print(f"Camera: {args.camera}, {len(images)} images, max time offset {abs(offsets).max()} ms", flush=True)
-    pose_path = args.output / "poses.json"
-    if pose_path.resolve() == (args.root / "poses/poses.json").resolve() or (
-            args.poses is not None and pose_path.exists() and pose_path.samefile(args.poses)):
-        raise ValueError("Output poses.json must be separate from the input poses.json")
-    if (args.output / "images").resolve() == images[0].parent.resolve():
-        raise ValueError("Output images must be separate from the original images")
-    raw, cameras, edges = measurements(images, size, args.cache, args.refresh)
-    pixels = camera_pixels(raw, size[0], K, dist, args.mirrored)
-    print(f"Horizontal mirror correction: {args.mirrored}, undistortion: {dist is not None}", flush=True)
-    result = solve(args, frames, K, pixels, cameras, edges)
-    from left_export import export, write_poses
-    model = export(args.output, images, K, size, dist, args.mirrored, *result)
-    write_poses(pose_path, source, frames, images, model, args.camera)
+    poses = args.poses or args.root / "poses/poses.json"
+    scene = load_camera(args.root, args.camera, poses, image_dir=args.image_dir,
+                        intrinsics=args.intrinsics, max_dt_ms=args.max_dt_ms,
+                        mirrored=args.mirrored, use_distortion=True)
+    validate_output(args.root, args.output, poses, scene.paths)
+    raw, cameras, edges = measurements(scene.paths, scene.size, args.cache, args.refresh)
+    pixels = camera_pixels(raw, scene.size[0], scene.K, scene.dist, scene.mirrored)
+    result = solve(args, scene, pixels, cameras, edges)
+    export_result(args.output, scene, result)
 
 
 if __name__ == "__main__":

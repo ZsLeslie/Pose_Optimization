@@ -1,11 +1,49 @@
-# 左右相机视觉与激光雷达联合优化
+# 相机位姿优化
+
+## 前相机与左、右相机的跨相机优化
+
+在项目根目录按需选择一条命令。每次独立优化一侧，省略 `--camera` 时默认选择左相机。此入口需要 Python 3.10、NumPy、SciPy、OpenCV、PyCOLMAP、PyTorch、TorchVision、LightGlue 和相应权重。
+
+```bash
+~/venvs/2dgs_env/bin/python src/optimize_cross.py --camera right
+~/venvs/2dgs_env/bin/python src/optimize_cross.py --camera left
+```
+
+| 相机 | 图像 | 内参 | 默认输出 |
+|---|---|---|---|
+| `right` | `right_images/right_*.jpg` | `intrinsics/right_camera_intrinsic.yaml` | `output/right/` |
+| `left` | `images/left_*.jpg` | `intrinsics/left_camera_intrinsic.yaml` | `output/left/` |
+
+默认优先读取 `poses/cad/poses.json`。若缺失，仅在 `poses/poses.json` 的来源路径含 `pipeline_cad` 时使用该文件并打印提示。也可显式指定 `--poses PATH`。程序逐帧核对前相机位姿与 `sparse_metric` 中的同名图像，检查前相机与所选侧相机的初始外参在各帧间是否一致。侧图按毫秒时间戳关联，容差为 50 ms。两侧图像均水平翻转，匹配和导出时均不去畸变。只使用标定文件中的图像尺寸和相机矩阵。`front_images` 已去畸变，使用稀疏模型的 PINHOLE 内参。缺少的前图跳过匹配，保留对应的侧相机帧。
+
+1. 将稀疏点投影到所选侧相机，拟合侧墙平面，并按平面内点的 COLMAP 观测轨迹选择最多 4 张共视前图。用平面单应矩阵把前图变换到近似侧相机视角，运行 ALIKED + LightGlue，再将前图匹配坐标映射回原始分辨率。
+2. 保留置信度至少 0.2 且距前图已三角化观测不超过 5 像素的匹配。每张侧图的特征和三维点各只用一次。检查正深度和初始投影偏差，按三维点 ID 留出约 20% 的对应关系。前图像素邻近关联存在误差，沿隧道方向的深度误差会放大侧图纵向残差。
+3. 侧图相邻和隔帧匹配也使用 ALIKED + LightGlue。对匹配做 MAGSAC 筛选、轨迹去冲突，按轨迹留出约 20%。从 CAD 位姿开始拟合共享外参，再联合优化共享外参、逐帧侧相机位姿和侧图三角化点。前相机和 `sparse_metric` 三维点固定。跨相机重投影使用 Cauchy 损失，横、纵向尺度分别为 10、40 像素。侧图轨迹使用 Huber 损失。此入口不读取激光数据。
+4. 对同一批留出观测比较跨相机重投影误差、跨相机 Sampson 距离和侧图相邻帧 Sampson 距离。留出数据不参与位姿拟合，但共用稀疏模型和选图过程。指标反映图像几何一致性，不能直接换算为绝对定位精度。
+
+每侧的 `poses.json` 仅更新输入 JSON 中所选相机的位姿。两条默认命令分别以 CAD 为初值，输出不会自动合并。若要在保留已优化左位姿的同时优化右相机，可在右相机命令后加 `--poses output/left/poses.json`，前提是该文件中的右位姿仍为 CAD 初值。
+
+`report.json` 记录验证误差、共享外参、缺图和各帧观测数。帧记录中的 `anchors` 为零表示该帧依赖侧图轨迹和共享外参先验。`sparse/0` 和 `images` 是配套的侧相机 PINHOLE 模型与仅水平翻转的原分辨率 PNG。用 `--output PATH` 改变目录。重复运行会覆盖该目录内同名结果。匹配缓存 `matches.npz` 按相机、输入内容、匹配代码和 `--pairs` 校验。用 `--refresh` 重新提取匹配，`--device cuda` 或 `--device cpu` 可指定设备。
+
+## 代码结构
+
+| 模块 | 用途 |
+|---|---|
+| `optimize_cross.py`、`optimize_poses.py` | 跨相机优化、侧相机视觉与可选激光优化的命令入口 |
+| `camera_io.py`、`camera_rig.py` | 图像与内参读取、时间戳配对、位姿校验和外参先验 |
+| `cross_matching.py`、`sift_matching.py` | ALIKED + LightGlue 和 RootSIFT 特征匹配 |
+| `feature_matching.py` | 相邻及隔帧匹配、MAGSAC 筛选、缓存校验和读写 |
+| `track_geometry.py`、`bundle_adjustment.py` | 轨迹拆分、极线误差、三角化、鲁棒 BA 和轨迹筛选 |
+| `lidar_constraints.py`、`colmap_export.py` | 激光点到面约束、COLMAP 与位姿 JSON 导出 |
+
+## 左右相机视觉与激光雷达联合优化
 
 每次选择一个相机运行，默认优化左相机。左右两侧共用同一套匹配、BA 和激光约束参数。模型沿用输入前相机参考系，单位为米。
 
 | 参数 | 图像 | 内参 | 默认联合优化结果 |
 |---|---|---|---|
-| `--camera left` | `images/left_*.jpg` | `left_camera_intrinsic.yaml` | [outputs/poses.json](outputs/poses.json) |
-| `--camera right` | `right_images/right_*.jpg` | `right_camera_intrinsic.yaml` | [outputs_right/poses.json](outputs_right/poses.json) |
+| `--camera left` | `images/left_*.jpg` | `intrinsics/left_camera_intrinsic.yaml` | [outputs/poses.json](outputs/poses.json) |
+| `--camera right` | `right_images/right_*.jpg` | `intrinsics/right_camera_intrinsic.yaml` | [outputs_right/poses.json](outputs_right/poses.json) |
 
 输出目录下的 `poses.json` 沿用输入 JSON 的结构、元数据和帧顺序。每帧仅更新选中相机的 `qvec_wxyz`、`tvec`、`camera_center_world`、`camera_from_world` 和 `world_from_camera`。四元数按 wxyz 排列，表示世界到相机的旋转。其他相机保持输入值。
 
@@ -16,30 +54,18 @@
 - 导入对应输出目录下的 `sparse/0`，将图像目录设为同一输出目录下的 `images`。右相机可使用 `pycolmap.Reconstruction("outputs_right/sparse/0")` 回读。
 - `cameras.bin` 保存共享的 PINHOLE 内参，`images.bin` 保存图像名、位姿和实际二维观测，`points3D.bin` 保存三维坐标、RGB 颜色、重投影误差和观测轨迹。保留 `rigs.bin` 和 `frames.bin` 以支持新版 COLMAP 的单相机模型。
 - 位姿沿用世界到相机的变换 `X_cam = R @ X_world + t`，光心为 `-R.T @ t`。COLMAP 像素中心从 (0.5, 0.5) 开始，导出时在 OpenCV 主点和二维观测上同时加 0.5。焦距、姿态和世界点保持不变。
-- 左右原图均按水平镜像处理。导出图像已翻转到标定方向，保留原时间戳并保存为无损 PNG。直接使用输出图像，避免再次翻转或混用根目录的原始 JPEG。若给定畸变系数，图像和观测会采用相同内参去畸变。
+- 左右原图均按水平镜像处理。导出图像已翻转到标定方向，保留原时间戳并保存为无损 PNG。直接使用输出图像，避免再次翻转或混用根目录的原始 JPEG。左图及其观测不做去畸变。右相机给定畸变系数时，图像和观测会采用相同内参去畸变。
 
-## 运行
+## 运行视觉与激光优化
 
-本机使用 Python 3.10、NumPy、SciPy、OpenCV 和 PyCOLMAP 4.1.1。在项目根目录运行以下命令完成优化并验证结果。
+在项目根目录选择对应的命令。以下示例显式指定本项目的 ASCII PLY，前三列为 x、y、z，单位为米。
 
-```powershell
-D:/Software/miniconda/envs/lidar/python.exe src/optimize_poses.py --camera left
-D:/Software/miniconda/envs/lidar/python.exe src/optimize_poses.py --camera right
-D:/Software/miniconda/envs/lidar/python.exe -B -m unittest discover -s tests -v
+```bash
+~/venvs/2dgs_env/bin/python src/optimize_poses.py --camera left --lidar laser/laser.ply
+~/venvs/2dgs_env/bin/python src/optimize_poses.py --camera right --lidar laser/laser.ply
 ```
 
-默认读入 `poses/poses.json`、所选相机的图像与内参和 `laser_456_reference.ply`。使用 `--lidar PATH` 指定同坐标系、同尺度且有重叠的 ASCII PLY，前三列为 x、y、z。控制台显示验证误差。
-
-可以单独指定任意输入路径。显式传入的相对路径以运行命令时的工作目录为准。`--root` 只影响未指定的默认路径。下面以右相机为例。
-
-```powershell
-python src/optimize_poses.py --camera right `
-  --image-dir .\right_images `
-  --poses .\poses\poses.json `
-  --intrinsics .\right_camera_intrinsic.yaml `
-  --lidar .\laser_456_reference.ply `
-  --output .\outputs_right
-```
+此入口默认读取 `poses/poses.json`。内参优先从 `intrinsics/` 读取，缺失时尝试根目录下同名文件。未指定激光路径时沿用 `laser_456_reference.ply`。显式传入的相对路径以运行命令时的工作目录为准。`--root` 只影响未指定的默认路径。
 
 | 选项 | 用途 |
 |---|---|
@@ -48,17 +74,17 @@ python src/optimize_poses.py --camera right `
 | `--poses PATH` | 初始位姿 JSON，需包含前相机和所选相机的位姿，二者之间的初始外参须固定 |
 | `--output PATH` | 指定导出根目录。重复运行覆盖同名结果，换数据集时建议使用新目录 |
 | `--visual-only` | 仅用视觉优化，分别写到 `outputs_visual/` 或 `outputs_right_visual/` |
-| `--intrinsics PATH` | 读取标定方向的 OpenCV 内参文件，可含畸变系数 |
+| `--intrinsics PATH` | 读取标定方向的 OpenCV 内参文件，仅右相机使用畸变系数 |
 | `--no-mirrored` | 仅当原始输入已与标定方向一致时使用 |
 | `--cache PATH.npz` | 可选的匹配缓存，默认不写。与 `--refresh` 一起使用可强制刷新 |
 
 ## 算法与假设
 
 1. 从输入 JSON 读取位姿。按毫秒时间戳为每个 front 帧寻找所选相机最近的图像，要求一一对应且时间差不超过 `--max-dt-ms`（默认 50）。没有插值或估计时间偏移。
-2. 读取对应的内参。当前左相机文件不含畸变系数，右相机使用原标定工程 `stereo_calib/src/right_camera_intrinsic.yaml` 的内参和畸变系数。已经去畸变的图像应使用对应的新内参并省略畸变系数。
-3. 在半分辨率提取 RootSIFT，将特征坐标转换到原图尺度。在相邻帧和跨一帧图像间做双向匹配及 MAGSAC 基础矩阵筛选。可选缓存 仅保存原图坐标和匹配关系，按图像内容、分辨率、OpenCV 版本和匹配代码校验。每次运行都会重新应用镜像设置和内参。
+2. 读取对应的内参。左相机忽略文件中的畸变系数，此入口的右相机使用标定文件中的内参和畸变系数。已经去畸变的图像应使用对应的新内参并省略畸变系数。
+3. 在半分辨率提取 RootSIFT，将特征坐标转换到原图尺度。在相邻帧和跨一帧图像间做双向匹配及 MAGSAC 基础矩阵筛选。可选缓存仅保存原图坐标和匹配关系，按图像内容、分辨率、OpenCV 版本和匹配代码校验。每次运行都会重新应用镜像设置和内参。
 4. 将匹配连成轨迹，剔除同帧有多个不同观测的冲突轨迹。按轨迹随机留出约 20% 做验证，其余轨迹用于拟合。基于原始 JSON 推导共享外参，保持相机光心不变。由于运动接近直线，只拟合垂直于主要运动方向的两个旋转分量。
-5. 用多视图射线三角化，检查正深度、视差和初始重投影误差。以共享修正后的每帧旋转和原始光心为软约束，同时优化左相机位姿和三维点。用 Schur 消元求解两轮鲁棒 BA，Huber 阈值依次为 3 和 1.5 像素。每轮结束后剔除误差达到 4 像素的观测及不足两帧的点。
+5. 用多视图射线三角化，检查正深度、视差和初始重投影误差。以共享修正后的每帧旋转和原始光心为软约束，同时优化所选相机位姿和三维点。用 Schur 消元求解两轮鲁棒 BA，Huber 阈值依次为 3 和 1.5 像素。每轮结束后剔除误差达到 4 像素的观测及不足两帧的点。
 6. 联合求解时，沿世界 Z 轴每米留出中间 20 cm 的激光点。其余激光点构建近邻索引。取最近激光点周围的 32 个点拟合局部平面，排除分布接近直线、表面不平整、离边界过远或超出距离门限的对应。没有可靠平面的点保留视觉约束。
 7. 在同一个目标函数中优化共享六自由度外参、所选相机的逐帧位姿和三维点，固定前相机和激光数据。目标由 Huber 重投影损失、Cauchy 点到面损失以及共享外参和逐帧先验组成。四轮重建对应，最大关联距离依次为 18、14、10、8 cm。所有轮次使用同一批视觉点，不因激光距离较大而删点。
 8. `--position-sigma-m 0.002`、`--rotation-sigma-deg 0.15` 约束每帧相对共享外参的变化。`--lidar-sigma-m 0.020` 控制激光权重，首轮取两倍。参数越小约束越强，不代表测量精度或修正上限。行进方向缺少几何约束，共享光心偏移在前相机 X、Y、Z 三轴的先验尺度取 10、15、2 mm。视觉每轮最多 `--iterations 60` 步，联合阶段每轮最多 20 步。
