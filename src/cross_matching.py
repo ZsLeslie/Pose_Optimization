@@ -1,6 +1,7 @@
 """Match side-camera frames to each other and to oblique front views."""
 from collections import Counter
 from functools import lru_cache
+import hashlib
 
 import cv2 as cv
 import numpy as np
@@ -65,7 +66,12 @@ def plane_warp(front, side, Kf, Ks, center, normal):
     rel = side @ np.linalg.inv(front)
     n = front[:3, :3] @ normal
     distance = n @ (front[:3, :3] @ center + front[:3, 3])
-    return Ks @ (rel[:3, :3] + np.outer(rel[:3, 3], n) / distance) @ np.linalg.inv(Kf)
+    if abs(distance) < 1e-6:
+        return None
+    H = Ks @ (rel[:3, :3] + np.outer(rel[:3, 3], n) / distance) @ np.linalg.inv(Kf)
+    if not np.isfinite(H).all() or np.linalg.cond(H) > 1e12:
+        return None
+    return H
 
 
 def front_intrinsics(camera):
@@ -76,16 +82,14 @@ def front_intrinsics(camera):
     return K
 
 
-def collect(scene, model, available, device, pairs):
+@lru_cache(maxsize=1)
+def matching_functions(device):
+    """Load the networks once, and only if a matching pass misses its cache."""
     import torch
     from lightglue import ALIKED, LightGlue
 
-    paths, K, size = scene.paths, scene.K, scene.size
     if device == "auto":
         device = "cuda" if torch.cuda.is_available() else "cpu"
-    cv.setNumThreads(3)
-    cv.setRNGSeed(2026)
-    rng = np.random.default_rng(2026)
     extractor = ALIKED(max_num_keypoints=1200, detection_threshold=.05).eval().to(device)
     matcher = LightGlue(features="aliked", filter_threshold=.05).eval().to(device)
 
@@ -101,6 +105,18 @@ def collect(scene, model, available, device, pairs):
         result = matcher({"image0": a, "image1": b})
         return result["matches"][0].cpu().numpy(), result["scores"][0].cpu().numpy()
 
+    return features, match
+
+
+def collect(scene, model, available, device, pairs, warp_poses=None):
+    """Rebuild front warps on every pass. Temporal features only depend on side images."""
+    paths, K, size = scene.paths, scene.K, scene.size
+    cv.setNumThreads(3)
+    cv.setRNGSeed(2026)
+    rng = np.random.default_rng(2026)
+    features, match = matching_functions(device)
+    side_poses = scene.side if warp_poses is None else warp_poses
+
     @lru_cache(maxsize=12)
     def front_gray(image_id):
         camera = model.images[image_id].camera
@@ -108,7 +124,7 @@ def collect(scene, model, available, device, pairs):
 
     ids = np.array(list(model.points3D.keys()))
     X = np.array([model.points3D[k].xyz for k in ids])
-    tracks = TemporalMatches()
+    tracks = TemporalMatches() if warp_poses is None else None
     cross = []
     temporal = (1024, 576)
     virtual = (640, 256)
@@ -118,10 +134,11 @@ def collect(scene, model, available, device, pairs):
     clahe = cv.createCLAHE(4., (10, 6))
     for i, path in enumerate(paths):
         image = read_image(path, size, mirrored=scene.mirrored)
-        feat = features(clahe.apply(cv.resize(image, temporal, interpolation=cv.INTER_AREA)))
-        xy = transform(to_full, feat["keypoints"][0].cpu().numpy())
-        tracks.add(xy, feat, lambda a, b: match(a, b)[0])
-        patch = wall_patch(X, scene.side[i], K, size, rng)
+        if tracks is not None:
+            feat = features(clahe.apply(cv.resize(image, temporal, interpolation=cv.INTER_AREA)))
+            xy = transform(to_full, feat["keypoints"][0].cpu().numpy())
+            tracks.add(xy, feat, lambda a, b: match(a, b)[0])
+        patch = wall_patch(X, side_poses[i], K, size, rng)
         if patch is not None:
             indices, center, normal = patch
             votes = Counter(e.image_id for k in ids[indices] for e in model.points3D[k].track.elements
@@ -134,7 +151,9 @@ def collect(scene, model, available, device, pairs):
                 j, _ = available[image_id]
                 camera = model.images[image_id].camera
                 Kf = front_intrinsics(camera)
-                H = plane_warp(scene.front[j], scene.side[i], Kf, A @ K, center, normal)
+                H = plane_warp(scene.front[j], side_poses[i], Kf, A @ K, center, normal)
+                if H is None:
+                    continue
                 warped = cv.warpPerspective(front_gray(image_id), H, virtual)
                 ref = features(clahe.apply(warped))
                 links, scores = match(ref, side)
@@ -146,17 +165,25 @@ def collect(scene, model, available, device, pairs):
                 cross.append(np.column_stack((np.full(len(xf), i), np.full(len(xf), j),
                                               xf, xs, scores))[valid])
         if i % 5 == 0 or i+1 == len(paths):
-            print(f"{i+1}/{len(paths)} frames, {tracks.count} temporal, "
+            progress = f"{tracks.count} temporal, " if tracks is not None else ""
+            print(f"{i+1}/{len(paths)} frames, {progress}"
                   f"{sum(map(len, cross))} cross-camera matches", flush=True)
-    if not sum(map(len, cross)):
-        raise ValueError("Insufficient temporal or cross-camera matches")
-    return (*tracks.arrays(), np.vstack(cross))
+    matches = np.vstack(cross) if cross else np.empty((0, 7))
+    if tracks is None:
+        return (matches,)
+    if not len(matches):
+        raise ValueError("Insufficient cross-camera matches")
+    return (*tracks.arrays(), matches)
 
 
-def measurements(scene, model, available, *, root, poses, cache, refresh, pairs, device):
+def measurements(scene, model, available, *, root, poses, cache, refresh, pairs, device,
+                 warp_poses=None):
     files = [poses, *sorted((root / "sparse_metric").glob("*.bin")), *scene.paths,
              *sorted(path for _, path in available.values())]
-    settings = (scene.camera, scene.size, scene.K.tolist(), scene.mirrored, pairs, device)
+    side = scene.side if warp_poses is None else warp_poses
+    pose_key = hashlib.sha256(side.tobytes()).hexdigest()
+    settings = (scene.camera, scene.size, scene.K.tolist(), scene.mirrored, pairs, device, pose_key)
+    fields = ("pixels", "cameras", "edges", "cross") if warp_poses is None else ("cross",)
     return cached_matches(cache, refresh, code=__file__,
-                          files=files, settings=settings, fields=("pixels", "cameras", "edges", "cross"),
-                          compute=lambda: collect(scene, model, available, device, pairs))
+                          files=files, settings=settings, fields=fields,
+                          compute=lambda: collect(scene, model, available, device, pairs, warp_poses))
