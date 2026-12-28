@@ -1,4 +1,4 @@
-"""Optimize a side camera trajectory using visual and laser constraints in metric BA."""
+"""Optimize a left, mid or right camera trajectory using visual and laser constraints."""
 import argparse
 import os
 from pathlib import Path
@@ -11,7 +11,7 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from bundle_adjustment import bundle, project, prune, triangulate_tracks
-from camera_io import camera_pixels, load_camera, validate_output
+from camera_io import add_camera_argument, camera_pixels, load_camera, validate_output
 from colmap_export import export_result
 from lidar_constraints import check_alignment, read_xyz, refine
 from sift_matching import measurements
@@ -22,11 +22,13 @@ def options():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="Base for default paths only (default: project directory)")
-    parser.add_argument("--camera", choices=("left", "right"), default="left")
+    add_camera_argument(parser)
     parser.add_argument("--image-dir", type=Path,
-                        help="Directory of left_*.jpg or right_*.jpg (default: ROOT/images or ROOT/right_images)")
+                        help="Override the directory containing <camera>_<timestamp>.jpg")
     parser.add_argument("--poses", type=Path, help="Input pose JSON (default: ROOT/poses/poses.json)")
-    parser.add_argument("--output", type=Path, help="Default: ROOT/outputs or ROOT/outputs_right")
+    parser.add_argument("--output", type=Path,
+                        help="Default: ROOT/outputs, ROOT/outputs_mid or ROOT/outputs_right "
+                             "(append _visual for --visual-only)")
     parser.add_argument("--cache", type=Path, help="Optional feature cache (.npz)")
     parser.add_argument("--refresh", action="store_true", help="Recompute cached feature matches")
     parser.add_argument("--intrinsics", type=Path, help="Calibration YAML for the unmirrored view")
@@ -44,7 +46,7 @@ def options():
     if min(args.rotation_sigma_deg, args.position_sigma_m, args.iterations, args.lidar_sigma_m) <= 0:
         parser.error("Positive prior sigmas and iteration count required")
     if args.output is None:
-        folder = "outputs" if args.camera == "left" else "outputs_right"
+        folder = "outputs" if args.camera == "left" else f"outputs_{args.camera}"
         args.output = args.root / (folder + ("_visual" if args.visual_only else ""))
     if not args.visual_only and args.lidar is None:
         args.lidar = args.root / "laser_456_reference.ply"

@@ -40,7 +40,7 @@ def transform(H, xy):
 
 
 def wall_patch(X, pose, K, size, rng):
-    """Fit the largest approximately vertical wall in the side camera frustum."""
+    """Fit a dominant plane facing the camera, including a local ceiling patch."""
     y = X @ pose[:3, :3].T + pose[:3, 3]
     pix = y @ K.T
     visible = (y[:, 2] > .1) & (pix[:, :2] > 0).all(1) & (pix[:, :2] < pix[:, 2:] * size).all(1)

@@ -1,4 +1,4 @@
-"""Data association and calibrated feature measurements for a side camera."""
+"""Data association and calibrated feature measurements for the selected camera."""
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -7,6 +7,14 @@ import cv2 as cv
 import numpy as np
 
 from camera_rig import rig_poses
+
+
+IMAGE_DIRS = {"left": "images", "mid": "mid_images", "right": "right_images"}
+
+
+def add_camera_argument(parser):
+    parser.add_argument("--camera", choices=tuple(IMAGE_DIRS), default="left",
+                        help="Camera to optimize (default: left)")
 
 
 @dataclass
@@ -50,7 +58,7 @@ def load_camera(root, camera, poses_path, *, max_dt_ms=50, intrinsics=None, imag
             "m", "wxyz", "world_to_camera"):
         raise ValueError("Expected metric world-to-camera poses in wxyz order")
     frames = sorted(source["frames"], key=lambda f: timestamp(f["front_image_name"]))
-    image_dir = image_dir or root / {"left": "images", "right": "right_images"}[camera]
+    image_dir = image_dir or root / IMAGE_DIRS[camera]
     images = sorted(image_dir.glob(f"{camera}_*.jpg"), key=timestamp)
     if len(frames) < 3:
         raise ValueError(f"Expected at least three frames in {poses_path}")
@@ -88,7 +96,8 @@ def validate_output(root, out, poses, paths):
         if target.resolve() == source.resolve() or (
                 target.exists() and source.exists() and target.samefile(source)):
             raise ValueError("Output poses.json must be separate from input poses")
-    directories = (paths[0].parent, root / "images", root / "right_images", root / "front_images")
+    directories = [paths[0].parent, root / "front_images"]
+    directories.extend(root / folder for folder in IMAGE_DIRS.values())
     if (out / "images").resolve() in {folder.resolve() for folder in directories}:
         raise ValueError("Output images must be separate from input images")
 
