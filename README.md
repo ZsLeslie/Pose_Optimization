@@ -8,9 +8,11 @@
 ~/venvs/2dgs_env/bin/python src/optimize_all.py
 ```
 
-程序从同一份 CAD 初值出发，先分别用前相机约束左、右相机，再固定本次生成的左右模型，联合约束中相机。各阶段均复用 `optimize_cross.py`，默认执行最多两轮匹配和 BA。可传入 `--device cuda`、`--warp-rounds 2`、`--pairs 4`。各阶段的模型、图像和缓存写在临时目录中，运行结束后清理。已有的单相机结果保持不变。
+程序从同一份 CAD 初值出发，先分别用前相机约束左、右相机，再固定左右相机的优化位姿和三维点，联合约束中相机。三个阶段在同一进程中复用 ALIKED、LightGlue 和跨相机求解器。前相机稀疏模型只读取一次，左右相机参考模型直接在内存中传递。中相机匹配时按需读取左右原图，水平翻转后转换为灰度图，不做去畸变。默认每台相机最多执行两轮匹配和 BA，可传入 `--device cuda`、`--warp-rounds 2`、`--pairs 4`。
 
-如需改用视觉与激光点云方案，以下命令会分别对三台相机执行 `optimize_poses.py`，再合并位姿。
+批量优化只写最终的 `poses.json`，跳过中间 COLMAP 模型导出、PNG 编码、匹配缓存和分相机文件。已有的单相机结果保持不变。如需导出模型或复用磁盘匹配缓存，请使用下方的单相机命令。
+
+如需改用视觉与激光点云方案，以下命令会复用 `optimize_poses.py` 的求解流程，独立优化三台相机。激光点云只读取一次，三台相机共享训练和验证用的 KD 树。
 
 ```bash
 ~/venvs/2dgs_env/bin/python src/optimize_all.py --lidar laser/laser.ply --output output/all_lidar

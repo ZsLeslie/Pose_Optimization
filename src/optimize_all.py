@@ -1,18 +1,23 @@
 """Optimize left, right and mid cameras and publish one frame-aligned poses.json."""
 import argparse
 import json
-import subprocess
-import sys
+import os
 from pathlib import Path
-from tempfile import NamedTemporaryFile, TemporaryDirectory
+from tempfile import NamedTemporaryFile
+from time import perf_counter
+
+# Include the numerical libraries and model initialization in the CLI runtime.
+START_TIME = perf_counter()
+
+for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
+    os.environ[key] = "1"
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from camera_io import pose_path
+from camera_io import load_camera, pose_path
 
 
-# Keep mid last: its reference models are produced by the first two stages.
 SOURCES = {"left": "left", "right": "right", "mid": "mid_joint"}
 
 
@@ -76,26 +81,69 @@ def merge(base, sources):
     return result
 
 
-def optimize(args, base, work):
-    # Each process releases its model and GPU memory before the next camera starts.
-    script = Path(__file__).with_name("optimize_poses.py" if args.lidar else "optimize_cross.py")
-    sources = {}
-    for camera in SOURCES:
-        directory = work / camera
-        cmd = [sys.executable, "-u", script, "--camera", camera, "--root", args.root,
-               "--poses", base, "--output", directory]
-        if args.lidar:
-            cmd.extend(["--lidar", args.lidar])
-        else:
-            cmd.extend(["--device", args.device, "--warp-rounds", str(args.warp_rounds)])
-            if camera == "mid":
-                cmd.extend(["--reference", "left", "right", "--reference-root", work])
-            else:
-                cmd.extend(["--reference", "front", "--pairs", str(args.pairs)])
-        print(f"Optimizing {camera}", flush=True)
-        subprocess.run(cmd, check=True)
-        sources[camera] = directory / "poses.json"
-    return merge(base, sources)
+def optimize_cross_camera(args, scene, refs, available=None):
+    import cross_matching
+    import side_references
+    from optimize_cross import solve
+
+    def match_round(number, warp_poses=None):
+        print(f"Matching with homographies for round {number}/{args.warp_rounds}", flush=True)
+        if available is None:
+            return side_references.collect(scene, refs, args.device, warp_poses)
+        return cross_matching.collect(scene, refs[0].model, available, args.device,
+                                      args.pairs, warp_poses)
+
+    print(f"Optimizing {scene.camera}", flush=True)
+    result, report = solve(scene, refs, match_round(1), warp_rounds=args.warp_rounds,
+                           rematch=lambda n, poses: match_round(n, poses)[0])
+    print(f"Selected homography round {report['selected_round']}", flush=True)
+    return result
+
+
+def optimize(args, base):
+    from colmap_export import camera_pose, update_pose
+
+    result, target = read_frames(base)
+    scenes = {name: load_camera(args.root, name, base, use_distortion=args.lidar is not None)
+              for name in SOURCES}
+    # Both the shared front model and mid's reference indices use timestamp order.
+    order = [f["front_image_name"] for f in scenes["left"].frames]
+    front_poses = np.array([target[name]["front"]["camera_from_world"] for name in order])
+    for scene in scenes.values():
+        if (len(order) != len(target) or order != [f["front_image_name"] for f in scene.frames]
+                or not np.allclose(front_poses, scene.front, atol=1e-6, rtol=0)):
+            raise ValueError(f"{scene.camera}: inconsistent frame keys or front trajectory")
+
+    def store(camera, state):
+        for name, rotation, center in zip(order, *state[:2], strict=True):
+            pose = target[name][camera]
+            update_pose(pose, camera_pose(rotation, center))
+            check_pose(pose, f"{name} {camera}")
+
+    if args.lidar:
+        from lidar_constraints import LaserIndex, read_xyz
+        from optimize_poses import optimize_camera
+
+        laser = LaserIndex(read_xyz(args.lidar))
+        for camera, scene in scenes.items():
+            print(f"Optimizing {camera}", flush=True)
+            store(camera, optimize_camera(scene, laser))
+    else:
+        import cross_matching
+        import side_references
+
+        model, available = cross_matching.load_front_model(args.root, scenes["left"])
+        front = [side_references.front_reference(scenes["left"], model)]
+        sides = []
+        for camera in ("left", "right"):
+            scene = scenes[camera]
+            state = optimize_cross_camera(args, scene, front, available)
+            store(camera, state)
+            sides.append(side_references.memory_reference(scene, state))
+            del state
+        del front, model, available
+        store("mid", optimize_cross_camera(args, scenes["mid"], sides))
+    return result
 
 
 def publish(result, target):
@@ -144,8 +192,7 @@ def main():
     if args.merge_only:
         result = merge(base, sources)
     else:
-        with TemporaryDirectory(prefix="stages-", dir=output) as work:
-            result = optimize(args, base, Path(work))
+        result = optimize(args, base)
     publish(result, target)
     print(f"Saved {len(result['frames'])} frames with front, left, mid and right to {target.resolve()}")
 
@@ -153,5 +200,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
         raise SystemExit(f"Could not produce combined poses: {exc}") from exc
+    elapsed = round(perf_counter() - START_TIME, 2)
+    minutes, seconds = divmod(elapsed, 60)
+    hours, minutes = divmod(int(minutes), 60)
+    print(f"Total elapsed time: {hours:02d}:{minutes:02d}:{seconds:05.2f} ({elapsed:.2f} s)")

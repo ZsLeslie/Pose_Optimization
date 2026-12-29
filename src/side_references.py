@@ -11,6 +11,7 @@ from scipy.spatial.transform import Rotation
 
 import cross_matching as cm
 from camera_io import read_image, timestamp
+from colmap_export import build_model
 from feature_matching import TemporalMatches, cached_matches
 
 
@@ -23,12 +24,36 @@ class Reference:
     K: np.ndarray
     paths: list[Path]
     files: list[Path]
+    raw_mirrored: bool | None = None
+
+    def gray(self, i):
+        camera = self.images[i].camera
+        size = (camera.width, camera.height)
+        if self.raw_mirrored is None:
+            return read_image(self.paths[i], size)
+        # Match libpng's 15-bit BGR weights and truncation on the decoded JPEG.
+        # cv.transform rounds to nearest, so shift by just under half a level.
+        bgr = read_image(self.paths[i], size, color=True, mirrored=self.raw_mirrored)
+        weights = np.float32([[3737, 19234, 9797, -16383.5]]) / 32768
+        return cv.transform(bgr, weights)
 
 
 def front_reference(scene, model):
     images = [model.find_image_with_name(f["front_image_name"]) for f in scene.frames]
     K = np.array([cm.front_intrinsics(im.camera) for im in images])
     return Reference("front", model, scene.front, images, K, [], [])
+
+
+def memory_reference(scene, result):
+    """Keep just the solved side geometry and original image paths for mid."""
+    if scene.dist is not None:
+        raise ValueError("Raw side references require undistorted pixel coordinates")
+    model = build_model(scene.paths, scene.K, scene.size, *result)
+    images = [model.images[i + 1] for i in range(len(scene.paths))]
+    poses = np.tile(np.eye(4), (len(images), 1, 1))
+    poses[:, :3] = [im.cam_from_world().matrix() for im in images]
+    K = np.broadcast_to(scene.K, (len(images), 3, 3))
+    return Reference(scene.camera, model, poses, images, K, scene.paths, [], scene.mirrored)
 
 
 def load_reference(scene, name, directory, output):
@@ -84,9 +109,7 @@ def match_pair(ref, i, target, pose, K, features, match, clahe):
     common = Rotation.from_rotvec(.5 * delta).as_matrix() @ R1
     H1 = V @ common @ R1.T @ np.linalg.inv(ref.K[i])
     H2 = V @ common @ R2.T @ np.linalg.inv(K)
-    camera = ref.images[i].camera
-    # Exported PNGs already use the calibrated orientation.
-    source = read_image(ref.paths[i], (camera.width, camera.height))
+    source = ref.gray(i)
     a = features(clahe.apply(cv.warpPerspective(source, H1, size)))
     b = features(clahe.apply(cv.warpPerspective(target, H2, size)))
     links, scores = match(a, b)

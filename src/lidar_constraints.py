@@ -74,17 +74,25 @@ def training_mask(laser):
     return np.abs((laser[:, 2] % 1.) - .5) >= .10
 
 
+class LaserIndex:
+    """Share the same laser split and neighbor indices across cameras."""
+
+    def __init__(self, xyz):
+        # Reserve consecutive 20 cm sections every meter before any neighbor search.
+        fit = training_mask(xyz)
+        if min(fit.sum(), (~fit).sum()) < 100:
+            raise ValueError("Not enough laser coverage along the world Z axis")
+        self.train = cKDTree(xyz[fit])
+        self.all_points = cKDTree(xyz)
+        self.held_out = cKDTree(xyz[~fit])
+
+
 def refine(laser, U, r, c, X, cam, point, xy, prior, sigma, max_iter):
-    # Reserve consecutive 20 cm sections every meter before any neighbor search.
-    fit = training_mask(laser)
-    if min(fit.sum(), (~fit).sum()) < 100:
-        raise ValueError("Not enough laser coverage along the world Z axis")
-    tree = cKDTree(laser[fit])
     rig = Rig(U, np.eye(3), np.zeros(3))
     logs = []
     for dist, weight_scale, cutoff in [(.18, 2., .06), (.14, 1., .04),
                                        (.10, 1., .025), (.08, 1., .02)]:
-        planes = associate(tree, X, dist, sigma * weight_scale, cutoff)
+        planes = associate(laser.train, X, dist, sigma * weight_scale, cutoff)
         r, c, X, err, costs, rig = bundle(r, c, X, cam, point, xy, *prior,
                                          huber=1.5, max_iter=min(max_iter, 20),
                                          planes=planes, rig=rig)
@@ -105,7 +113,7 @@ def check_alignment(laser, baseline, final, stages, hold, cameras, pixels, K):
                             "fraction_over_15cm": float(np.mean(d > .15))}
         return stats
 
-    result = {"all_points": distances(cKDTree(laser), [baseline, final])}
+    result = {"all_points": distances(laser.all_points, [baseline, final])}
     # Re-triangulate held-out feature pairs without plane factors, using only poses.
     # Select the central part of each withheld strip from the visual solution.
     ids = hold.ravel()
@@ -117,11 +125,10 @@ def check_alignment(laser, baseline, final, stages, hold, cameras, pixels, K):
     mask = good & (np.abs(a[:, 2] % 1. - .5) < .06)
     if mask.sum() < 30 or not np.isfinite(b[mask]).all():
         raise ValueError("Insufficient held-out pairs within laser validation strips")
-    test_laser = laser[~training_mask(laser)]
-    result["held_out_laser_points"] = len(test_laser)
+    result["held_out_laser_points"] = laser.held_out.n
     result["held_out_pairs"] = int(mask.sum())
     result["invalid_after"] = int((mask & ~ok).sum())
-    result["held_out_triangulation"] = distances(cKDTree(test_laser), [a[mask], b[mask]])
+    result["held_out_triangulation"] = distances(laser.held_out, [a[mask], b[mask]])
     for key in ("all_points", "held_out_triangulation"):
         v, j = [result[key][k]["median_m"] for k in ("visual", "joint")]
         print(f"{key}: {v*100:.2f} -> {j*100:.2f} cm", flush=True)

@@ -11,3 +11,4 @@ intrinsics/
 *.ply
 *.yaml
 *.db
+camera.json
