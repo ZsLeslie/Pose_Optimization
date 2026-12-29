@@ -1,4 +1,4 @@
-"""Optimize left, right and mid cameras and publish one frame-aligned poses.json."""
+"""Optimize left, right and mid cameras and publish camera.json or legacy poses.json."""
 import argparse
 import json
 import os
@@ -15,6 +15,7 @@ for key in ("OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS", "OMP_NUM_THREADS"):
 import numpy as np
 from scipy.spatial.transform import Rotation
 
+from camera_export import CAMERAS, camera_document, camera_parameters, load_template
 from camera_io import load_camera, pose_path
 
 
@@ -55,9 +56,8 @@ def check_pose(pose, label):
         raise ValueError(f"{label}: inconsistent pose fields")
 
 
-def merge(base, sources):
-    # The indexed dictionaries refer to the original frames, preserving CAD order and metadata.
-    result, target = read_frames(base)
+def merge(target, sources):
+    """Update the combined trajectory in place, indexed by front image name."""
     for camera in SOURCES:
         path = sources[camera]
         _, frames = read_frames(path)
@@ -78,7 +78,6 @@ def merge(base, sources):
             check_pose(other[camera], f"{path} {name} {camera}")
             poses[camera] = other[camera]
         print(f"{camera}: {len(frames)} poses from {path}", flush=True)
-    return result
 
 
 def optimize_cross_camera(args, scene, refs, available=None):
@@ -100,10 +99,10 @@ def optimize_cross_camera(args, scene, refs, available=None):
     return result
 
 
-def optimize(args, base):
+def optimize(args, base, target):
+    """Update the indexed poses in place and return the export calibration if requested."""
     from colmap_export import camera_pose, update_pose
 
-    result, target = read_frames(base)
     scenes = {name: load_camera(args.root, name, base, use_distortion=args.lidar is not None)
               for name in SOURCES}
     # Both the shared front model and mid's reference indices use timestamp order.
@@ -120,10 +119,13 @@ def optimize(args, base):
             update_pose(pose, camera_pose(rotation, center))
             check_pose(pose, f"{name} {camera}")
 
+    params = None
     if args.lidar:
         from lidar_constraints import LaserIndex, read_xyz
         from optimize_poses import optimize_camera
 
+        if args.format == "camera":
+            params = camera_parameters(args.root, scenes=scenes)
         laser = LaserIndex(read_xyz(args.lidar))
         for camera, scene in scenes.items():
             print(f"Optimizing {camera}", flush=True)
@@ -133,6 +135,8 @@ def optimize(args, base):
         import side_references
 
         model, available = cross_matching.load_front_model(args.root, scenes["left"])
+        if args.format == "camera":
+            params = camera_parameters(args.root, model=model, scenes=scenes)
         front = [side_references.front_reference(scenes["left"], model)]
         sides = []
         for camera in ("left", "right"):
@@ -143,7 +147,7 @@ def optimize(args, base):
             del state
         del front, model, available
         store("mid", optimize_cross_camera(args, scenes["mid"], sides))
-    return result
+    return params
 
 
 def publish(result, target):
@@ -164,9 +168,15 @@ def main():
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--poses", type=Path, help="Initial CAD poses JSON")
     parser.add_argument("--output", type=Path, help="Final output directory (default: ROOT/output/all)")
+    parser.add_argument("--format", choices=("camera", "poses"), default="camera",
+                        help="Write camera.json (default) or legacy poses.json")
+    parser.add_argument("--camera-template", type=Path, help="Distance and laser data (default: ROOT/camera.json)")
     mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--convert", type=Path, help="Convert an existing combined poses.json without solving")
     mode.add_argument("--merge-only", action="store_true", help="Merge existing per-camera results")
     mode.add_argument("--lidar", type=Path, help="Use visual + LiDAR optimization for all three cameras")
+    parser.add_argument("--right-distortion", action="store_true",
+                        help="With --convert or --merge-only, use right-camera LiDAR calibration")
     for name, folder in SOURCES.items():
         parser.add_argument(f"--{name}-poses", type=Path,
                             help=f"With --merge-only, default ROOT/output/{folder}/poses.json")
@@ -178,21 +188,39 @@ def main():
         parser.error("--pairs and --warp-rounds must be positive")
     if not args.merge_only and any(getattr(args, f"{c}_poses") for c in SOURCES):
         parser.error("Per-camera input files require --merge-only")
-    base = pose_path(args.root, args.poses)
+    if args.convert and (args.poses or args.format != "camera"):
+        parser.error("--convert takes a combined poses.json and writes camera.json")
+    if args.right_distortion and (args.format != "camera" or not (args.convert or args.merge_only)):
+        parser.error("--right-distortion is for camera.json conversion or merging only")
+    base = args.convert or pose_path(args.root, args.poses)
+    template_path = args.camera_template or args.root / "camera.json"
     output = args.output or args.root / "output/all"
-    target = output / "poses.json"
+    target = output / f"{args.format}.json"
     sources = {c: getattr(args, f"{c}_poses") or args.root / "output" / folder / "poses.json"
                for c, folder in SOURCES.items()}
-    inputs = [base, args.root / "poses/poses.json", args.root / "poses/cad/poses.json",
-              *sources.values(), args.root / "output/mid/poses.json", args.root / "output/mid_lidar/poses.json"]
+    inputs = [base, template_path, args.root / "camera.json", args.root / "poses/poses.json",
+              args.root / "poses/cad/poses.json", *sources.values(), args.root / "output/mid/poses.json",
+              args.root / "output/mid_lidar/poses.json"]
     if (target.resolve() in {path.resolve() for path in inputs}
             or (output / "sparse/0/images.bin").is_file() or (output / "report.json").is_file()):
-        parser.error("Choose an output directory separate from CAD and per-camera inputs")
+        parser.error("Choose an output directory separate from input files and the camera template")
     output.mkdir(parents=True, exist_ok=True)
+    result, frames = read_frames(base)
+    template = load_template(template_path, len(frames)) if args.format == "camera" else None
+    if template is not None:
+        for key, poses in frames.items():
+            for name in (CAMERAS if args.convert else ("front",)):
+                check_pose(poses[name], f"{key} {name}")
+
+    params = None
     if args.merge_only:
-        result = merge(base, sources)
-    else:
-        result = optimize(args, base)
+        merge(frames, sources)
+    elif not args.convert:
+        params = optimize(args, base, frames)
+    if template is not None:
+        if params is None:
+            params = camera_parameters(args.root, right_distortion=args.right_distortion)
+        result = camera_document(template, result, params)
     publish(result, target)
     print(f"Saved {len(result['frames'])} frames with front, left, mid and right to {target.resolve()}")
 

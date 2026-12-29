@@ -70,6 +70,16 @@ def load_camera(root, camera, poses_path, *, max_dt_ms=50, intrinsics=None, imag
     offsets = dt[indices, np.arange(len(frames))]
     if np.any(np.diff(indices) <= 0) or abs(offsets).max() > max_dt_ms:
         raise ValueError(f"{camera} timestamps are ambiguous, missing or too far apart")
+    K, size, dist = read_calibration(root, camera, intrinsics, use_distortion)
+    front, side = rig_poses(frames, camera)
+    print(f"{len(frames)} {camera} frames, max offset {abs(offsets).max()} ms, "
+          f"horizontal flip: {mirrored}, undistortion: {dist is not None}", flush=True)
+    return CameraData(camera, source, frames, [images[i] for i in indices], K, size,
+                      dist, mirrored, front, side)
+
+
+def read_calibration(root, camera, intrinsics=None, use_distortion=False):
+    """Read the calibration used for matching or exporting a side camera."""
     calibration = intrinsics or root / "intrinsics" / f"{camera}_camera_intrinsic.yaml"
     if intrinsics is None and not calibration.is_file():
         calibration = root / calibration.name
@@ -83,11 +93,7 @@ def load_camera(root, camera, poses_path, *, max_dt_ms=50, intrinsics=None, imag
     fs.release()
     if K is None or K.shape != (3, 3) or min(size) <= 0:
         raise ValueError(f"Invalid {camera} camera calibration")
-    front, side = rig_poses(frames, camera)
-    print(f"{len(frames)} {camera} frames, max offset {abs(offsets).max()} ms, "
-          f"horizontal flip: {mirrored}, undistortion: {dist is not None}", flush=True)
-    return CameraData(camera, source, frames, [images[i] for i in indices], K, size,
-                      dist, mirrored, front, side)
+    return K, size, dist
 
 
 def validate_output(root, out, poses, paths):
