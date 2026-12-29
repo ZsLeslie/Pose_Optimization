@@ -1,6 +1,41 @@
 # 相机位姿优化
 
-两个入口都用 `--camera left`、`--camera mid` 或 `--camera right` 选择一个相机，省略时默认选择左相机。每次只更新所选相机的位姿，其他相机保持输入值。请在项目根目录按数据来源选择一个入口，两者可独立运行。
+## 一次优化左、中、右相机
+
+在项目根目录运行以下命令，默认只保留一个结果文件 `output/all/poses.json`。
+
+```bash
+~/venvs/2dgs_env/bin/python src/optimize_all.py
+```
+
+程序从同一份 CAD 初值出发，先分别用前相机约束左、右相机，再固定本次生成的左右模型，联合约束中相机。各阶段均复用 `optimize_cross.py`，默认执行最多两轮匹配和 BA。可传入 `--device cuda`、`--warp-rounds 2`、`--pairs 4`。各阶段的模型、图像和缓存写在临时目录中，运行结束后清理。已有的单相机结果保持不变。
+
+如需改用视觉与激光点云方案，以下命令会分别对三台相机执行 `optimize_poses.py`，再合并位姿。
+
+```bash
+~/venvs/2dgs_env/bin/python src/optimize_all.py --lidar laser/laser.ply --output output/all_lidar
+```
+
+### 仅合并已有结果
+
+已有左、右和中相机的优化结果时，可跳过匹配与求解。
+
+```bash
+~/venvs/2dgs_env/bin/python src/optimize_all.py --merge-only
+```
+
+默认分别从 `output/left/poses.json`、`output/right/poses.json` 和 `output/mid_joint/poses.json` 提取对应相机的位姿。可用 `--left-poses`、`--right-poses`、`--mid-poses` 指定文件。以下命令保留左右相机跨视角结果，同时采用中相机的激光优化结果。
+
+```bash
+~/venvs/2dgs_env/bin/python src/optimize_all.py --merge-only \
+  --mid-poses output/mid_lidar/poses.json --output output/all_mid_lidar
+```
+
+以上命令都可用 `--poses PATH` 指定 CAD 初值，用 `--output DIR` 指定最终目录。合并以 `front_image_name` 为键，沿用 CAD 文件的帧顺序、前相机位姿和元数据。程序检查帧集合、前相机轨迹和各位姿字段的一致性。仅在三台相机结果都通过检查后才替换目标目录的 `poses.json`。
+
+## 单独优化一台相机
+
+以下两个入口都用 `--camera left`、`--camera mid` 或 `--camera right` 选择一个相机，省略时默认选择左相机。每次只更新所选相机的位姿，其他相机保持输入值。
 
 - `optimize_cross.py` 使用 ALIKED + LightGlue 做跨相机优化。左右相机默认参考前相机，中相机默认联合参考已优化的左右相机。
 - `optimize_poses.py` 使用所选相机的帧间 RootSIFT 匹配和激光点云，也可加 `--visual-only` 只做帧间视觉优化。
@@ -67,6 +102,7 @@
 
 | 模块 | 用途 |
 |---|---|
+| `optimize_all.py` | 按依赖顺序运行三台相机的优化或复用已有结果，合并输出一个位姿文件 |
 | `optimize_cross.py`、`optimize_poses.py` | 跨相机优化、目标相机视觉与可选激光优化的命令入口 |
 | `camera_io.py`、`camera_rig.py` | 图像与内参读取、时间戳配对、位姿校验和外参先验 |
 | `side_references.py`、`landmark_matching.py` | 左右参考模型加载及公共视角匹配、前图模式下的补充匹配 |
