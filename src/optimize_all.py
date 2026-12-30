@@ -170,7 +170,7 @@ def main():
     parser.add_argument("--output", type=Path, help="Final output directory (default: ROOT/output/all)")
     parser.add_argument("--format", choices=("camera", "poses"), default="camera",
                         help="Write camera.json (default) or legacy poses.json")
-    parser.add_argument("--camera-template", type=Path, help="Distance and laser data (default: ROOT/camera.json)")
+    parser.add_argument("--camera-template", type=Path, help="Frame distances and coordinate metadata (default: ROOT/camera.json)")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--convert", type=Path, help="Convert an existing combined poses.json without solving")
     mode.add_argument("--merge-only", action="store_true", help="Merge existing per-camera results")

@@ -47,15 +47,6 @@ def camera_parameters(root, *, model=None, scenes=None, right_distortion=False):
 
 
 def camera_document(template, result, params):
-    # The template specifies the laser origin and axes in the front camera frame.
-    rotation = np.asarray(template["laser_rotation"], dtype=float)
-    offset = np.asarray(template["laser_offset_mm"], dtype=float) / 1000.
-    if (rotation.shape != (3, 3) or offset.shape != (3,) or not np.isfinite(offset).all()
-            or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-6, rtol=0)
-            or not np.isclose(np.linalg.det(rotation), 1., atol=1e-6, rtol=0)):
-        raise ValueError("Invalid laser extrinsics in camera template")
-    laser_from_front = np.column_stack((rotation.T, -rotation.T @ offset))
-
     # The sample has no filenames. Its distance records follow acquisition order.
     ordered = sorted(result["frames"], key=lambda f: timestamp(f["front_image_name"]))
     frames = []
@@ -66,10 +57,6 @@ def camera_document(template, result, params):
             H = np.asarray(pose["camera_from_world"], dtype=float)
             cameras[name] = dict(R=H[:3, :3].tolist(), t=H[:3, 3].tolist(),
                                  cam_pos=pose["camera_center_world"])
-        H = laser_from_front @ np.asarray(frame["poses"]["front"]["camera_from_world"])
-        R, t = H[:, :3], H[:, 3]
-        cameras["laser"] = dict(R=R.tolist(), t=t.tolist(), cam_pos=(-R.T @ t).tolist())
         frames.append(dict(distance=record["distance"], cameras=cameras))
     return dict(coordinate_system=template["coordinate_system"], note=template["note"],
-                laser_offset_mm=template["laser_offset_mm"], laser_rotation=template["laser_rotation"],
                 num_frames=len(frames), cameras=params, frames=frames)

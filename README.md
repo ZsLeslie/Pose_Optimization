@@ -26,8 +26,8 @@
 ~/venvs/2dgs_env/bin/python src/optimize_all.py --convert output/all/poses.json
 ```
 
-- 新文件的 `frames[].cameras` 包含 `front`、`left`、`mid`、`right` 和 `laser`。四台相机保留优化结果的世界坐标系和朝向。`R` 和 `t` 将世界坐标变换到相机坐标，`cam_pos = -R.T @ t`，位置和平移单位为米。
-- 样例中没有图像名，程序按前图时间戳升序逐帧对应样例的 `distance`。样例须与输入轨迹对应同一段采集数据，帧数一致。可用 `--camera-template PATH` 指定其他样例。每帧激光位姿由前相机位姿和样例的 `laser_rotation`、`laser_offset_mm` 计算。
+- 新文件的 `frames[].cameras` 仅包含 `front`、`left`、`mid` 和 `right`，使用 `--lidar` 优化时也只导出这四台相机。四台相机保留优化结果的世界坐标系和朝向。`R` 和 `t` 将世界坐标变换到相机坐标，`cam_pos = -R.T @ t`，位置和平移单位为米。
+- 样例中没有图像名，程序按前图时间戳升序逐帧对应样例的 `distance`。样例须与输入轨迹对应同一段采集数据，帧数一致。可用 `--camera-template PATH` 指定其他样例。样例无需提供激光雷达外参或位姿。
 - 前相机内参取自 `sparse_metric`，主点按 OpenCV 像素中心约定减去 0.5。左、中、右内参取自各自的 YAML 文件，对应水平翻转后的图像。未使用畸变校正的相机写入五个零。激光优化时仅右相机使用标定畸变参数。转换或合并已有结果时，若右相机使用了畸变校正，请加 `--right-distortion`。
 - 重新优化或合并时传入 `--format poses` 可继续输出原格式的 `poses.json`，保留输入的帧顺序和元数据，此时无需样例。
 
@@ -118,7 +118,7 @@
 | 模块 | 用途 |
 |---|---|
 | `optimize_all.py` | 按依赖顺序运行三台相机的优化或复用已有结果，合并输出一个位姿文件 |
-| `camera_export.py` | 按采集顺序输出相机内参、四台相机位姿和激光位姿 |
+| `camera_export.py` | 输出四台相机的内参，按采集顺序输出里程和相机位姿 |
 | `optimize_cross.py`、`optimize_poses.py` | 跨相机优化、目标相机视觉与可选激光优化的命令入口 |
 | `camera_io.py`、`camera_rig.py` | 图像与内参读取、时间戳配对、位姿校验和外参先验 |
 | `side_references.py`、`landmark_matching.py` | 左右参考模型加载及公共视角匹配、前图模式下的补充匹配 |
